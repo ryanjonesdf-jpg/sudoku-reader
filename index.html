@@ -20,9 +20,14 @@
     .upload-btn { background: #2563eb; color: #fff; box-sizing: border-box; }
     .copy-btn { background: #16a34a; color: #fff; }
     .copy-btn:disabled { background: #374151; color: #9ca3af; }
+    .toggle-row {
+      display: flex; align-items: center; gap: 8px;
+      margin: 8px 0; font-size: 0.9rem; color: #d1d5db;
+    }
+    .toggle-row input { width: 18px; height: 18px; accent-color: #2563eb; }
     #status { font-size: 0.9rem; color: #fbbf24; min-height: 20px; margin: 6px 0; }
     textarea {
-      width: 100%; height: 220px; box-sizing: border-box;
+      width: 100%; height: 240px; box-sizing: border-box;
       background: #1e1e1e; color: #e5e7eb; border: 1px solid #333;
       border-radius: 8px; padding: 10px; font-family: monospace; font-size: 12px;
     }
@@ -37,9 +42,14 @@
     <input type="file" id="fileInput" accept="image/*" hidden />
   </label>
 
+  <label class="toggle-row">
+    <input type="checkbox" id="includePrompt" checked />
+    Include ranked first-principles solver prompt
+  </label>
+
   <div id="status">Ready. Select a screenshot to parse.</div>
 
-  <button id="copyBtn" class="btn copy-btn" disabled>Copy Grid to Clipboard</button>
+  <button id="copyBtn" class="btn copy-btn" disabled>Copy Prompt + Grid</button>
   <textarea id="output" readonly placeholder="Parsed grid will appear here..."></textarea>
   <canvas id="preview"></canvas>
 
@@ -48,7 +58,43 @@
     const BIG_DIGIT_MIN_H = 0.38;
     const CANDIDATE_MIN_INK = 0.03;
 
+    const SOLVER_PROMPT = `Find the next digit PLACEMENT move on this Sudoku board using first-principles logical deduction (no guessing or trial-and-error).
+
+Search strictly in this difficulty order (easiest to hardest) and use the LOWEST-RANKED technique that directly yields a digit placement:
+1. Naked Single (only candidate left in a cell)
+2. Hidden Single (only cell in a row, column, or box for a digit)
+3. Locked Candidates (Pointing Pairs/Triples, Box-Line Reduction)
+4. Naked Subsets (Pairs, Triples, Quads)
+5. Hidden Subsets (Pairs, Triples, Quads)
+6. Basic Fish (X-Wing, Swordfish, Jellyfish)
+7. Single-Digit Patterns (Skyscraper, 2-String Kite, Empty Rectangle)
+8. Wings (Y-Wing / XY-Wing, XYZ-Wing, W-Wing, WXYZ-Wing)
+9. Uniqueness (Unique Rectangles, BUG+1)
+10. Finned / Sashimi Fish (Finned X-Wing, Finned Swordfish)
+11. Chains & Loops (Simple Coloring, Remote Pairs, X-Chain, XY-Chain, AIC)
+12. Almost Locked Sets (ALS-XZ, ALS-XY-Wing, Sue de Coq)
+13. Advanced Chains & Patterns (Forcing Chains / Nets, Exocet, Death Blossom)
+
+Respond with:
+- The digit and cell (RxCy) to place
+- The technique name and difficulty rank (#1–#13)
+- A clear step-by-step first-principles explanation (and note any obvious OCR typos if present)`;
+
+    let rawGridText = "";
     let workerPromise = null;
+
+    function updateOutput() {
+      const includePrompt = document.getElementById("includePrompt").checked;
+      const copyBtn = document.getElementById("copyBtn");
+      copyBtn.textContent = includePrompt ? "Copy Prompt + Grid" : "Copy Grid Only";
+      if (!rawGridText) return;
+      document.getElementById("output").value = includePrompt
+        ? `${SOLVER_PROMPT}\n\n${rawGridText}`
+        : rawGridText;
+    }
+
+    document.getElementById("includePrompt").addEventListener("change", updateOutput);
+
     async function getWorker() {
       if (!workerPromise) {
         workerPromise = (async () => {
@@ -189,7 +235,6 @@
       if (!file) return;
 
       const status = document.getElementById("status");
-      const output = document.getElementById("output");
       const copyBtn = document.getElementById("copyBtn");
       const preview = document.getElementById("preview");
 
@@ -295,8 +340,8 @@
         );
       }
 
-      const finalText = `Grid: ${placedStr}\n` + rowsOut.join("\n");
-      output.value = finalText;
+      rawGridText = `Grid: ${placedStr}\n` + rowsOut.join("\n");
+      updateOutput();
       preview.style.display = "block";
       copyBtn.disabled = false;
       status.textContent = "Done! Verify the overlay below, then tap Copy.";
