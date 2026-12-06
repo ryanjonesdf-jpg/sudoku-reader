@@ -1,194 +1,311 @@
-import sys
-import cv2
-import numpy as np
-import pytesseract
-import pyperclip
-from PIL import ImageGrab
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Sudoku Reader</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      background: #121212; color: #f1f1f1; margin: 0; padding: 16px;
+    }
+    h2 { margin: 0 0 12px; font-size: 1.2rem; }
+    .btn {
+      display: block; width: 100%; padding: 14px; margin: 10px 0;
+      font-size: 1rem; font-weight: 600; text-align: center;
+      border: none; border-radius: 10px; cursor: pointer;
+    }
+    .upload-btn { background: #2563eb; color: #fff; box-sizing: border-box; }
+    .copy-btn { background: #16a34a; color: #fff; }
+    .copy-btn:disabled { background: #374151; color: #9ca3af; }
+    #status { font-size: 0.9rem; color: #fbbf24; min-height: 20px; margin: 6px 0; }
+    textarea {
+      width: 100%; height: 220px; box-sizing: border-box;
+      background: #1e1e1e; color: #e5e7eb; border: 1px solid #333;
+      border-radius: 8px; padding: 10px; font-family: monospace; font-size: 12px;
+    }
+    canvas { width: 100%; border-radius: 8px; margin-top: 12px; display: none; }
+  </style>
+</head>
+<body>
+  <h2>Arcade Sudoku → Text</h2>
 
-# Update if Tesseract is installed elsewhere
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+  <label class="btn upload-btn">
+    Pick Screenshot
+    <input type="file" id="fileInput" accept="image/*" hidden />
+  </label>
 
-# Tuning thresholds
-COLOR_DIST_THRESH = 35     # Pixel distance from cell background to count as "ink"
-BIG_DIGIT_MIN_H = 0.38     # Min contour height ratio to classify as a placed digit
-CANDIDATE_MIN_INK = 0.03   # Min ink ratio in a 3x3 sub-slot to count as a pencil mark
+  <div id="status">Ready. Select a screenshot to parse.</div>
 
+  <button id="copyBtn" class="btn copy-btn" disabled>Copy Grid to Clipboard</button>
+  <textarea id="output" readonly placeholder="Parsed grid will appear here..."></textarea>
+  <canvas id="preview"></canvas>
 
-def load_image(path: str | None) -> np.ndarray:
-    if path:
-        img = cv2.imread(path)
-        if img is None:
-            raise FileNotFoundError(f"Could not read image: {path}")
-        return img
+  <script>
+    const COLOR_DIST_THRESH = 35;
+    const BIG_DIGIT_MIN_H = 0.38;
+    const CANDIDATE_MIN_INK = 0.03;
 
-    # No path provided -> grab image directly from Windows clipboard
-    clip = ImageGrab.grabclipboard()
-    if clip is None:
-        raise ValueError("Clipboard does not contain an image. Pass a file path or copy a screenshot first.")
-    return cv2.cvtColor(np.array(clip.convert("RGB")), cv2.COLOR_RGB2BGR)
+    let workerPromise = null;
+    async function getWorker() {
+      if (!workerPromise) {
+        workerPromise = (async () => {
+          const w = await Tesseract.createWorker("eng");
+          await w.setParameters({
+            tessedit_char_whitelist: "123456789",
+            tessedit_pageseg_mode: Tesseract.PSM.SINGLE_CHAR,
+          });
+          return w;
+        })();
+      }
+      return workerPromise;
+    }
 
+    function findGridBBox(data, w, h) {
+      if (h / w >= 0.85 && h / w <= 1.15) return { x: 0, y: 0, w, h };
 
-def find_grid_bbox(img: np.ndarray) -> tuple[int, int, int, int]:
-    """Locates the 9x9 Sudoku board in an Arcade Sudoku screenshot (or a cropped board)."""
-    h, w = img.shape[:2]
+      // 1. Bottom of dark header bar (top 30%)
+      let headerBottom = 0;
+      const topLimit = Math.floor(h * 0.30);
+      for (let y = 0; y < topLimit; y++) {
+        let sum = 0;
+        for (let x = 0; x < w; x += 2) {
+          const i = (y * w + x) * 4;
+          sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        }
+        if (sum / (w / 2) < 85) headerBottom = y + 1;
+      }
 
-    # If the screenshot is already roughly square, assume it's pre-cropped
-    if 0.85 <= (h / w) <= 1.15:
-        return 0, 0, w, h
+      // 2. Top of bright yellow bottom panel (lower 65%)
+      let yellowTop = h;
+      const botStart = Math.floor(h * 0.35);
+      for (let y = botStart; y < h; y++) {
+        let yellowCount = 0, total = 0;
+        for (let x = 0; x < w; x += 2) {
+          const i = (y * w + x) * 4;
+          if (data[i] > 200 && data[i + 1] > 180 && data[i + 2] < 80) yellowCount++;
+          total++;
+        }
+        if (yellowCount / total > 0.5) { yellowTop = y; break; }
+      }
 
-    # 1. Find the bottom of the dark top header bar (top 30% of screen)
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    row_means = gray.mean(axis=1)
-    dark_rows = np.where(row_means[: int(h * 0.30)] < 85)[0]
-    header_bottom = int(dark_rows[-1]) + 1 if len(dark_rows) else 0
+      // 3. Active board rows (row std > 12)
+      let y1 = -1, y2 = -1;
+      for (let y = headerBottom; y < yellowTop; y++) {
+        let sum = 0, sumSq = 0, n = 0;
+        for (let x = 0; x < w; x += 2) {
+          const i = (y * w + x) * 4;
+          for (let c = 0; c < 3; c++) {
+            const v = data[i + c];
+            sum += v; sumSq += v * v; n++;
+          }
+        }
+        const mean = sum / n;
+        const std = Math.sqrt(Math.max(0, sumSq / n - mean * mean));
+        if (std > 12) {
+          if (y1 === -1) y1 = y;
+          y2 = y + 1;
+        }
+      }
 
-    # 2. Find the top of the bright yellow control panel (lower 65% of screen)
-    b, g, r = cv2.split(img)
-    yellow_mask = (r > 200) & (g > 180) & (b < 80)
-    yellow_row_frac = yellow_mask.mean(axis=1)
-    yellow_rows = np.where(yellow_row_frac[int(h * 0.35):] > 0.5)[0]
-    yellow_top = int(yellow_rows[0] + int(h * 0.35)) if len(yellow_rows) else h
+      if (y1 === -1) { y1 = headerBottom; y2 = Math.min(headerBottom + w, yellowTop); }
+      if (Math.abs((y2 - y1) - w) > w * 0.08) y2 = Math.min(y1 + w, yellowTop);
+      return { x: 0, y: y1, w, h: y2 - y1 };
+    }
 
-    # 3. Inside [header_bottom, yellow_top], find where the uniform gray margin ends
-    region = img[header_bottom:yellow_top]
-    row_std = region.std(axis=(1, 2))
-    active_rows = np.where(row_std > 12)[0]
+    function medianOf(arr) {
+      arr.sort((a, b) => a - b);
+      return arr[arr.length >> 1];
+    }
 
-    if len(active_rows):
-        y1 = header_bottom + int(active_rows[0])
-        y2 = header_bottom + int(active_rows[-1]) + 1
-    else:
-        y1 = header_bottom
-        y2 = min(header_bottom + w, yellow_top)
+    function connectedComponents(mask, iw, ih) {
+      const labels = new Int32Array(iw * ih);
+      const heights = [0];
+      let nextLabel = 1;
+      const stack = [];
 
-    # Keep the grid square (Arcade Sudoku spans full screen width)
-    grid_h = y2 - y1
-    if abs(grid_h - w) > w * 0.08:
-        y2 = min(y1 + w, yellow_top)
+      for (let y = 0; y < ih; y++) {
+        for (let x = 0; x < iw; x++) {
+          const idx = y * iw + x;
+          if (mask[idx] === 1 && labels[idx] === 0) {
+            const lbl = nextLabel++;
+            let minY = y, maxY = y;
+            stack.push(x, y);
+            labels[idx] = lbl;
 
-    return 0, y1, w, y2
+            while (stack.length) {
+              const cy = stack.pop(), cx = stack.pop();
+              if (cy < minY) minY = cy;
+              if (cy > maxY) maxY = cy;
+              for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                  const nx = cx + dx, ny = cy + dy;
+                  if (nx >= 0 && nx < iw && ny >= 0 && ny < ih) {
+                    const nIdx = ny * iw + nx;
+                    if (mask[nIdx] === 1 && labels[nIdx] === 0) {
+                      labels[nIdx] = lbl;
+                      stack.push(nx, ny);
+                    }
+                  }
+                }
+              }
+            }
+            heights[lbl] = maxY - minY + 1;
+          }
+        }
+      }
+      return { labels, heights };
+    }
 
+    async function ocrMask(labels, heights, iw, ih, worker) {
+      const pad = 14, scale = 2;
+      const cw = (iw + pad * 2) * scale, ch = (ih + pad * 2) * scale;
+      const c = document.createElement("canvas");
+      c.width = cw; c.height = ch;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.fillStyle = "#000";
 
-def read_big_digit(mask: np.ndarray) -> str:
-    """Runs single-character OCR on an isolated binary mask of a placed digit."""
-    # Invert so digit is black on white, then add padding for Tesseract
-    inv = cv2.bitwise_not(mask)
-    padded = cv2.copyMakeBorder(inv, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
-    padded = cv2.resize(padded, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+      const minKeepH = ih * 0.25;
+      for (let y = 0; y < ih; y++) {
+        for (let x = 0; x < iw; x++) {
+          const lbl = labels[y * iw + x];
+          if (lbl > 0 && heights[lbl] >= minKeepH) {
+            ctx.fillRect((x + pad) * scale, (y + pad) * scale, scale, scale);
+          }
+        }
+      }
 
-    config = "--psm 10 -c tessedit_char_whitelist=123456789"
-    text = pytesseract.image_to_string(padded, config=config).strip()
-    return text[0] if text and text[0].isdigit() else "?"
+      const { data: { text } } = await worker.recognize(c);
+      const match = text.trim().match(/[1-9]/);
+      return match ? match[0] : "?";
+    }
 
+    document.getElementById("fileInput").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
 
-def analyze_cell(cell: np.ndarray) -> tuple[str, list[int]]:
-    """Returns (placed_digit_or_empty, list_of_candidates)."""
-    ch, cw = cell.shape[:2]
+      const status = document.getElementById("status");
+      const output = document.getElementById("output");
+      const copyBtn = document.getElementById("copyBtn");
+      const preview = document.getElementById("preview");
 
-    # Trim 6% border to exclude grid lines
-    pad_y, pad_x = max(2, int(ch * 0.06)), max(2, int(cw * 0.06))
-    inner = cell[pad_y : ch - pad_y, pad_x : cw - pad_x]
-    ih, iw = inner.shape[:2]
+      status.textContent = "Loading OCR engine & image...";
+      copyBtn.disabled = true;
 
-    # Separate foreground (digits or orange highlight boxes) from cell background
-    bg_color = np.median(inner.reshape(-1, 3), axis=0)
-    dist = np.linalg.norm(inner.astype(np.float32) - bg_color, axis=2)
-    mask = (dist > COLOR_DIST_THRESH).astype(np.uint8) * 255
+      const img = new Image();
+      img.src = URL.createObjectURL(file);
+      await img.decode();
 
-    # Clean tiny noise specks
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    max_h = 0
-    if num_labels > 1:
-        # Exclude background label 0
-        max_h = int(stats[1:, cv2.CC_STAT_HEIGHT].max())
+      const fullCanvas = document.createElement("canvas");
+      fullCanvas.width = img.width; fullCanvas.height = img.height;
+      const fCtx = fullCanvas.getContext("2d", { willReadFrequently: true });
+      fCtx.drawImage(img, 0, 0);
+      const fullData = fCtx.getImageData(0, 0, img.width, img.height).data;
 
-    # Big placed digit check
-    if max_h >= ih * BIG_DIGIT_MIN_H:
-        # Keep only large components so stray border artifacts don't confuse OCR
-        clean_mask = np.zeros_like(mask)
-        for lbl in range(1, num_labels):
-            if stats[lbl, cv2.CC_STAT_HEIGHT] >= ih * 0.25:
-                clean_mask[labels == lbl] = 255
-        return read_big_digit(clean_mask), []
+      const box = findGridBBox(fullData, img.width, img.height);
+      preview.width = box.w; preview.height = box.h;
+      const pCtx = preview.getContext("2d", { willReadFrequently: true });
+      pCtx.drawImage(img, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+      const boardData = pCtx.getImageData(0, 0, box.w, box.h).data;
 
-    # Empty cell -> detect pencil marks by 3x3 positional slot
-    candidates = []
-    sub_h, sub_w = ih / 3.0, iw / 3.0
-    for sr in range(3):
-        for sc in range(3):
-            sy1, sy2 = int(sr * sub_h), int((sr + 1) * sub_h)
-            sx1, sx2 = int(sc * sub_w), int((sc + 1) * sub_w)
-            slot = mask[sy1:sy2, sx1:sx2]
-            ink_ratio = np.count_nonzero(slot) / max(1, slot.size)
-            if ink_ratio >= CANDIDATE_MIN_INK:
-                candidates.append(sr * 3 + sc + 1)
+      const worker = await getWorker();
+      status.textContent = "Reading cells...";
 
-    return "", candidates
+      const cellW = box.w / 9, cellH = box.h / 9;
+      let placedStr = "";
+      const rowsOut = [];
 
+      for (let r = 0; r < 9; r++) {
+        const tokens = [];
+        for (let c = 0; c < 9; c++) {
+          const cx1 = Math.floor(c * cellW), cy1 = Math.floor(r * cellH);
+          const padX = Math.max(2, Math.floor(cellW * 0.06));
+          const padY = Math.max(2, Math.floor(cellH * 0.06));
+          const ix1 = cx1 + padX, iy1 = cy1 + padY;
+          const iw = Math.floor(cellW) - padX * 2;
+          const ih = Math.floor(cellH) - padY * 2;
 
-def parse_board(img: np.ndarray, debug: bool = False) -> str:
-    x1, y1, x2, y2 = find_grid_bbox(img)
-    board_img = img[y1:y2, x1:x2]
-    bh, bw = board_img.shape[:2]
-    cell_h, cell_w = bh / 9.0, bw / 9.0
+          const rs = [], gs = [], bs = [];
+          for (let y = 0; y < ih; y += 2) {
+            for (let x = 0; x < iw; x += 2) {
+              const idx = ((iy1 + y) * box.w + (ix1 + x)) * 4;
+              rs.push(boardData[idx]); gs.push(boardData[idx + 1]); bs.push(boardData[idx + 2]);
+            }
+          }
+          const bgR = medianOf(rs), bgG = medianOf(gs), bgB = medianOf(bs);
 
-    debug_img = board_img.copy() if debug else None
-    placed_string = []
-    rows_out = []
+          const mask = new Uint8Array(iw * ih);
+          for (let y = 0; y < ih; y++) {
+            for (let x = 0; x < iw; x++) {
+              const idx = ((iy1 + y) * box.w + (ix1 + x)) * 4;
+              const dr = boardData[idx] - bgR;
+              const dg = boardData[idx + 1] - bgG;
+              const db = boardData[idx + 2] - bgB;
+              if (Math.hypot(dr, dg, db) > COLOR_DIST_THRESH) mask[y * iw + x] = 1;
+            }
+          }
 
-    for r in range(9):
-        row_tokens = []
-        for c in range(9):
-            cy1, cy2 = int(r * cell_h), int((r + 1) * cell_h)
-            cx1, cx2 = int(c * cell_w), int((c + 1) * cell_w)
-            cell = board_img[cy1:cy2, cx1:cx2]
+          const { labels, heights } = connectedComponents(mask, iw, ih);
+          const maxH = Math.max(...heights);
 
-            digit, cands = analyze_cell(cell)
+          let label = "", color = "#3b82f6";
+          if (maxH >= ih * BIG_DIGIT_MIN_H) {
+            const digit = await ocrMask(labels, heights, iw, ih, worker);
+            placedStr += digit;
+            tokens.push(digit);
+            label = digit;
+            color = "#22c55e";
+          } else {
+            placedStr += ".";
+            const cands = [];
+            const sw = iw / 3, sh = ih / 3;
+            for (let sr = 0; sr < 3; sr++) {
+              for (let sc = 0; sc < 3; sc++) {
+                let ink = 0, area = 0;
+                const sy1 = Math.floor(sr * sh), sy2 = Math.floor((sr + 1) * sh);
+                const sx1 = Math.floor(sc * sw), sx2 = Math.floor((sc + 1) * sw);
+                for (let y = sy1; y < sy2; y++) {
+                  for (let x = sx1; x < sx2; x++) {
+                    if (mask[y * iw + x]) ink++;
+                    area++;
+                  }
+                }
+                if (ink / Math.max(1, area) >= CANDIDATE_MIN_INK) cands.push(sr * 3 + sc + 1);
+              }
+            }
+            const cStr = cands.join("");
+            tokens.push(cStr ? `[${cStr}]` : ".");
+            label = cStr;
+          }
 
-            if digit:
-                placed_string.append(digit)
-                row_tokens.append(digit)
-                label = digit
-                color = (0, 180, 0)
-            else:
-                placed_string.append(".")
-                cand_str = "".join(map(str, cands))
-                row_tokens.append(f"[{cand_str}]" if cand_str else ".")
-                label = cand_str
-                color = (255, 0, 0)
+          // Draw verification overlay
+          pCtx.strokeStyle = "rgba(255, 255, 0, 0.7)";
+          pCtx.strokeRect(cx1, cy1, cellW, cellH);
+          pCtx.fillStyle = color;
+          pCtx.font = `bold ${Math.max(10, Math.floor(cellH * 0.28))}px monospace`;
+          pCtx.fillText(label, cx1 + 4, cy1 + cellH * 0.55);
+        }
 
-            if debug_img is not None:
-                cv2.rectangle(debug_img, (cx1, cy1), (cx2, cy2), (0, 255, 255), 1)
-                cv2.putText(
-                    debug_img, label, (cx1 + 3, cy1 + int(cell_h * 0.55)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA
-                )
+        rowsOut.push(
+          `R${r + 1}: ${tokens.slice(0, 3).join(" ")} | ${tokens.slice(3, 6).join(" ")} | ${tokens.slice(6, 9).join(" ")}`
+        );
+      }
 
-        # Format with 3x3 box separators for readability
-        formatted_row = (
-            f"R{r+1}: "
-            f"{' '.join(row_tokens[0:3])} | "
-            f"{' '.join(row_tokens[3:6])} | "
-            f"{' '.join(row_tokens[6:9])}"
-        )
-        rows_out.append(formatted_row)
+      const finalText = `Grid: ${placedStr}\n` + rowsOut.join("\n");
+      output.value = finalText;
+      preview.style.display = "block";
+      copyBtn.disabled = false;
+      status.textContent = "Done! Verify the overlay below, then tap Copy.";
+    });
 
-    if debug_img is not None:
-        cv2.imwrite("debug_grid.png", debug_img)
-        print("Saved visual verification to debug_grid.png")
-
-    output = f"Grid: {''.join(placed_string)}\n" + "\n".join(rows_out)
-    return output
-
-
-if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if a != "--debug"]
-    debug_mode = "--debug" in sys.argv[1:]
-    img_path = args[0] if args else None
-
-    image = load_image(img_path)
-    result = parse_board(image, debug=debug_mode)
-
-    print(result)
-    pyperclip.copy(result)
-    print("\n(Copied to clipboard!)")
+    document.getElementById("copyBtn").addEventListener("click", async () => {
+      await navigator.clipboard.writeText(document.getElementById("output").value);
+      document.getElementById("status").textContent = "Copied to clipboard!";
+    });
+  </script>
+</body>
+</html>
