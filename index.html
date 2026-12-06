@@ -1,0 +1,194 @@
+import sys
+import cv2
+import numpy as np
+import pytesseract
+import pyperclip
+from PIL import ImageGrab
+
+# Update if Tesseract is installed elsewhere
+pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+# Tuning thresholds
+COLOR_DIST_THRESH = 35     # Pixel distance from cell background to count as "ink"
+BIG_DIGIT_MIN_H = 0.38     # Min contour height ratio to classify as a placed digit
+CANDIDATE_MIN_INK = 0.03   # Min ink ratio in a 3x3 sub-slot to count as a pencil mark
+
+
+def load_image(path: str | None) -> np.ndarray:
+    if path:
+        img = cv2.imread(path)
+        if img is None:
+            raise FileNotFoundError(f"Could not read image: {path}")
+        return img
+
+    # No path provided -> grab image directly from Windows clipboard
+    clip = ImageGrab.grabclipboard()
+    if clip is None:
+        raise ValueError("Clipboard does not contain an image. Pass a file path or copy a screenshot first.")
+    return cv2.cvtColor(np.array(clip.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+
+def find_grid_bbox(img: np.ndarray) -> tuple[int, int, int, int]:
+    """Locates the 9x9 Sudoku board in an Arcade Sudoku screenshot (or a cropped board)."""
+    h, w = img.shape[:2]
+
+    # If the screenshot is already roughly square, assume it's pre-cropped
+    if 0.85 <= (h / w) <= 1.15:
+        return 0, 0, w, h
+
+    # 1. Find the bottom of the dark top header bar (top 30% of screen)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    row_means = gray.mean(axis=1)
+    dark_rows = np.where(row_means[: int(h * 0.30)] < 85)[0]
+    header_bottom = int(dark_rows[-1]) + 1 if len(dark_rows) else 0
+
+    # 2. Find the top of the bright yellow control panel (lower 65% of screen)
+    b, g, r = cv2.split(img)
+    yellow_mask = (r > 200) & (g > 180) & (b < 80)
+    yellow_row_frac = yellow_mask.mean(axis=1)
+    yellow_rows = np.where(yellow_row_frac[int(h * 0.35):] > 0.5)[0]
+    yellow_top = int(yellow_rows[0] + int(h * 0.35)) if len(yellow_rows) else h
+
+    # 3. Inside [header_bottom, yellow_top], find where the uniform gray margin ends
+    region = img[header_bottom:yellow_top]
+    row_std = region.std(axis=(1, 2))
+    active_rows = np.where(row_std > 12)[0]
+
+    if len(active_rows):
+        y1 = header_bottom + int(active_rows[0])
+        y2 = header_bottom + int(active_rows[-1]) + 1
+    else:
+        y1 = header_bottom
+        y2 = min(header_bottom + w, yellow_top)
+
+    # Keep the grid square (Arcade Sudoku spans full screen width)
+    grid_h = y2 - y1
+    if abs(grid_h - w) > w * 0.08:
+        y2 = min(y1 + w, yellow_top)
+
+    return 0, y1, w, y2
+
+
+def read_big_digit(mask: np.ndarray) -> str:
+    """Runs single-character OCR on an isolated binary mask of a placed digit."""
+    # Invert so digit is black on white, then add padding for Tesseract
+    inv = cv2.bitwise_not(mask)
+    padded = cv2.copyMakeBorder(inv, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
+    padded = cv2.resize(padded, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+
+    config = "--psm 10 -c tessedit_char_whitelist=123456789"
+    text = pytesseract.image_to_string(padded, config=config).strip()
+    return text[0] if text and text[0].isdigit() else "?"
+
+
+def analyze_cell(cell: np.ndarray) -> tuple[str, list[int]]:
+    """Returns (placed_digit_or_empty, list_of_candidates)."""
+    ch, cw = cell.shape[:2]
+
+    # Trim 6% border to exclude grid lines
+    pad_y, pad_x = max(2, int(ch * 0.06)), max(2, int(cw * 0.06))
+    inner = cell[pad_y : ch - pad_y, pad_x : cw - pad_x]
+    ih, iw = inner.shape[:2]
+
+    # Separate foreground (digits or orange highlight boxes) from cell background
+    bg_color = np.median(inner.reshape(-1, 3), axis=0)
+    dist = np.linalg.norm(inner.astype(np.float32) - bg_color, axis=2)
+    mask = (dist > COLOR_DIST_THRESH).astype(np.uint8) * 255
+
+    # Clean tiny noise specks
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    max_h = 0
+    if num_labels > 1:
+        # Exclude background label 0
+        max_h = int(stats[1:, cv2.CC_STAT_HEIGHT].max())
+
+    # Big placed digit check
+    if max_h >= ih * BIG_DIGIT_MIN_H:
+        # Keep only large components so stray border artifacts don't confuse OCR
+        clean_mask = np.zeros_like(mask)
+        for lbl in range(1, num_labels):
+            if stats[lbl, cv2.CC_STAT_HEIGHT] >= ih * 0.25:
+                clean_mask[labels == lbl] = 255
+        return read_big_digit(clean_mask), []
+
+    # Empty cell -> detect pencil marks by 3x3 positional slot
+    candidates = []
+    sub_h, sub_w = ih / 3.0, iw / 3.0
+    for sr in range(3):
+        for sc in range(3):
+            sy1, sy2 = int(sr * sub_h), int((sr + 1) * sub_h)
+            sx1, sx2 = int(sc * sub_w), int((sc + 1) * sub_w)
+            slot = mask[sy1:sy2, sx1:sx2]
+            ink_ratio = np.count_nonzero(slot) / max(1, slot.size)
+            if ink_ratio >= CANDIDATE_MIN_INK:
+                candidates.append(sr * 3 + sc + 1)
+
+    return "", candidates
+
+
+def parse_board(img: np.ndarray, debug: bool = False) -> str:
+    x1, y1, x2, y2 = find_grid_bbox(img)
+    board_img = img[y1:y2, x1:x2]
+    bh, bw = board_img.shape[:2]
+    cell_h, cell_w = bh / 9.0, bw / 9.0
+
+    debug_img = board_img.copy() if debug else None
+    placed_string = []
+    rows_out = []
+
+    for r in range(9):
+        row_tokens = []
+        for c in range(9):
+            cy1, cy2 = int(r * cell_h), int((r + 1) * cell_h)
+            cx1, cx2 = int(c * cell_w), int((c + 1) * cell_w)
+            cell = board_img[cy1:cy2, cx1:cx2]
+
+            digit, cands = analyze_cell(cell)
+
+            if digit:
+                placed_string.append(digit)
+                row_tokens.append(digit)
+                label = digit
+                color = (0, 180, 0)
+            else:
+                placed_string.append(".")
+                cand_str = "".join(map(str, cands))
+                row_tokens.append(f"[{cand_str}]" if cand_str else ".")
+                label = cand_str
+                color = (255, 0, 0)
+
+            if debug_img is not None:
+                cv2.rectangle(debug_img, (cx1, cy1), (cx2, cy2), (0, 255, 255), 1)
+                cv2.putText(
+                    debug_img, label, (cx1 + 3, cy1 + int(cell_h * 0.55)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA
+                )
+
+        # Format with 3x3 box separators for readability
+        formatted_row = (
+            f"R{r+1}: "
+            f"{' '.join(row_tokens[0:3])} | "
+            f"{' '.join(row_tokens[3:6])} | "
+            f"{' '.join(row_tokens[6:9])}"
+        )
+        rows_out.append(formatted_row)
+
+    if debug_img is not None:
+        cv2.imwrite("debug_grid.png", debug_img)
+        print("Saved visual verification to debug_grid.png")
+
+    output = f"Grid: {''.join(placed_string)}\n" + "\n".join(rows_out)
+    return output
+
+
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if a != "--debug"]
+    debug_mode = "--debug" in sys.argv[1:]
+    img_path = args[0] if args else None
+
+    image = load_image(img_path)
+    result = parse_board(image, debug=debug_mode)
+
+    print(result)
+    pyperclip.copy(result)
+    print("\n(Copied to clipboard!)")
